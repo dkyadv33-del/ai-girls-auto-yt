@@ -41,9 +41,31 @@ def save_state(done_ids: set[str]) -> None:
 def build_loader() -> instaloader.Instaloader:
   L = instaloader.Instaloader(quiet=True)
   if COOKIES_PATH.exists() and COOKIES_PATH.read_text(encoding="utf-8").strip():
+    # Strip #HttpOnly_ prefix so MozillaCookieJar loads sessionid too
+    raw = COOKIES_PATH.read_text(encoding="utf-8", errors="ignore")
+    cleaned = "\n".join(
+        line[len("#HttpOnly_"):] if line.startswith("#HttpOnly_") else line
+        for line in raw.splitlines()
+    )
+    COOKIES_PATH.write_text(cleaned + "\n", encoding="utf-8")
+
     jar = http.cookiejar.MozillaCookieJar(str(COOKIES_PATH))
     jar.load(ignore_discard=True, ignore_expires=True)
+    cookies_dict = {c.name: c.value for c in jar if "instagram.com" in c.domain}
+    print(f"Loaded {len(cookies_dict)} IG cookies | sessionid present: {'sessionid' in cookies_dict}")
+
     L.context._session.cookies.update(jar)
+    if "csrftoken" in cookies_dict:
+      L.context._session.headers["X-CSRFToken"] = cookies_dict["csrftoken"]
+
+    logged_in_user = L.test_login()
+    if logged_in_user:
+      L.context.username = logged_in_user
+      print(f"Authenticated as: {logged_in_user}")
+    else:
+      print("WARNING: test_login() returned None — cookies may be expired or blocked.")
+  else:
+    print("WARNING: cookies.txt is empty or missing!")
   return L
 
 
