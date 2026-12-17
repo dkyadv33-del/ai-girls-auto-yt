@@ -22,7 +22,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install instaloader
+          pip install -U gallery-dl
           sudo apt-get update && sudo apt-get install -y rclone
 
       - name: Configure secrets
