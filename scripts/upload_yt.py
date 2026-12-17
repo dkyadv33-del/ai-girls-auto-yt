@@ -1,7 +1,9 @@
+import asyncio
 import json
 import os
 import subprocess
 from pathlib import Path
+import requests
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -9,8 +11,9 @@ from googleapiclient.http import MediaFileUpload
 
 IG_USERNAME = os.environ.get("IG_USERNAME", "ai.girl_s").strip()
 DRIVE_BASE = os.environ.get("DRIVE_BASE", f"gdrive:IG_Auto_YT/{IG_USERNAME}").strip()
-YT_PRIVACY = os.environ.get("YT_PRIVACY", "public").strip()  # public / unlisted / private
+DEFAULT_PRIVACY = os.environ.get("YT_PRIVACY", "public").strip()
 YT_TOKEN_JSON = os.environ["YT_TOKEN_JSON"]
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
 UPLOADED_FILE = Path("uploaded_ids.txt")
 TMP_DIR = Path("tmp_upload")
@@ -57,20 +60,83 @@ def build_youtube_client():
   return build("youtube", "v3", credentials=creds)
 
 
-def make_title_and_desc(stem: str, caption: str) -> tuple[str, str]:
-  first_line = next((ln.strip() for ln in caption.splitlines() if ln.strip()), "")
-  if first_line:
-    title = first_line
-  else:
-    title = f"{IG_USERNAME} Reel"
-  if "#shorts" not in title.lower() and len(title) <= 91:
-    title = f"{title} #shorts"
-  title = title[:100]
+async def _shazam_check(audio_path: Path) -> dict | None:
+  from shazamio import Shazam
+  shazam = Shazam()
+  return await shazam.recognize(str(audio_path))
 
-  desc = caption if caption else f"Reel from @{IG_USERNAME}"
-  if "#shorts" not in desc.lower():
-    desc = f"{desc}\n\n#shorts"
-  return title, desc[:5000]
+
+def check_copyright_audio(mp4_path: Path) -> tuple[str, str]:
+  """Returns (privacy_status, log_message)."""
+  clip_path = TMP_DIR / "sample_audio.mp3"
+  clip_path.unlink(missing_ok=True)
+  ff = run([
+      "ffmpeg", "-y", "-i", str(mp4_path),
+      "-t", "20", "-vn", "-acodec", "libmp3lame",
+      "-ar", "44100", "-ac", "1", str(clip_path),
+  ])
+  if ff.returncode != 0 or not clip_path.exists():
+    return "unlisted", "Audio extract skipped/failed -> uploading safely as unlisted."
+
+  try:
+    result = asyncio.run(_shazam_check(clip_path))
+    track = result.get("track") if isinstance(result, dict) else None
+    if track:
+      title = track.get("title", "Unknown")
+      artist = track.get("subtitle", "Unknown")
+      return "private", f"COPYRIGHT RISK: Detected '{title}' by {artist} -> uploading as private."
+    return DEFAULT_PRIVACY, f"No commercial song matched -> uploading as {DEFAULT_PRIVACY}."
+  except Exception as e:
+    return "unlisted", f"Audio check error ({e}) -> uploading safely as unlisted."
+  finally:
+    clip_path.unlink(missing_ok=True)
+
+
+def generate_metadata_with_gemini(caption: str) -> tuple[str, str, list[str]]:
+  fallback_first = next((ln.strip() for ln in caption.splitlines() if ln.strip()), "")
+  fallback_title = fallback_first if fallback_first else f"{IG_USERNAME} Short"
+  if "#shorts" not in fallback_title.lower() and len(fallback_title) <= 91:
+    fallback_title = f"{fallback_title} #shorts"
+  fallback_title = fallback_title[:100]
+  fallback_desc = caption if caption else f"Follow for more! #{IG_USERNAME.replace('.', '')} #shorts"
+  if "#shorts" not in fallback_desc.lower():
+    fallback_desc = f"{fallback_desc}\n\n#shorts"
+
+  if not GEMINI_API_KEY:
+    return fallback_title, fallback_desc[:5000], ["shorts", "reels", "viral", "ai"]
+
+  prompt = f"""Generate YouTube Shorts metadata for an Instagram reel from @{IG_USERNAME}.
+Original Instagram caption:
+{caption if caption else "(no caption provided)"}
+
+Return ONLY valid JSON with keys:
+- "title": catchy short title under 75 chars ending with #shorts
+- "description": 1-2 engaging sentences + 5 relevant hashtags including #shorts
+- "tags": array of 8 to 12 concise SEO keywords (no # symbol)"""
+
+  try:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    resp = requests.post(
+        url,
+        json={
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json"},
+        },
+        timeout=30,
+    )
+    resp.raise_for_status()
+    text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+    parsed = json.loads(text)
+    title = str(parsed.get("title") or fallback_title).strip()[:100]
+    if "#shorts" not in title.lower() and len(title) <= 91:
+      title = f"{title} #shorts"
+    desc = str(parsed.get("description") or fallback_desc).strip()[:5000]
+    raw_tags = parsed.get("tags") or []
+    tags = [str(t).lstrip("#").strip()[:30] for t in raw_tags if str(t).strip()][:15]
+    return title, desc, tags
+  except Exception as e:
+    print(f"Gemini metadata fallback ({e})")
+    return fallback_title, fallback_desc[:5000], ["shorts", "reels", "viral", "ai"]
 
 
 def main() -> None:
@@ -83,7 +149,7 @@ def main() -> None:
     print("No pending reels to upload.")
     return
 
-  target = pending[0]  # oldest first
+  target = pending[0]
   stem = target[:-4]
   local_mp4 = TMP_DIR / target
   local_txt = TMP_DIR / f"{stem}.txt"
@@ -97,30 +163,38 @@ def main() -> None:
   if txt_res.returncode == 0 and local_txt.exists():
     caption = local_txt.read_text(encoding="utf-8", errors="ignore").strip()
 
-  title, description = make_title_and_desc(stem, caption)
-  youtube = build_youtube_client()
+  # 1. Pre-upload copyright audio check
+  privacy_status, audio_msg = check_copyright_audio(local_mp4)
+  print("Audio Check:", audio_msg)
 
+  # 2. Generate SEO title, description & tags
+  title, description, tags = generate_metadata_with_gemini(caption)
+  print(f"Generated Title: {title} | Tags: {len(tags)}")
+
+  # 3. Upload to YouTube
+  youtube = build_youtube_client()
   body = {
       "snippet": {
           "title": title,
           "description": description,
+          "tags": tags,
           "categoryId": "22",
       },
       "status": {
-          "privacyStatus": YT_PRIVACY,
+          "privacyStatus": privacy_status,
           "selfDeclaredMadeForKids": False,
       },
   }
 
   media = MediaFileUpload(str(local_mp4), mimetype="video/mp4", chunksize=-1, resumable=True)
-  print(f"Uploading {target} -> YouTube ({YT_PRIVACY}) | Title: {title}")
+  print(f"Uploading {target} -> YouTube ({privacy_status})")
   request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
   response = None
   while response is None:
     _, response = request.next_chunk()
 
   video_id = response.get("id")
-  print(f"Uploaded successfully! Video ID: {video_id}")
+  print(f"Uploaded successfully! Video ID: {video_id} ({privacy_status})")
 
   uploaded.add(target)
   save_uploaded(uploaded)
