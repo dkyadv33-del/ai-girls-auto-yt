@@ -47,6 +47,13 @@ def save_uploaded(uploaded: set[str]) -> None:
 def list_drive_mp4s() -> list[str]:
   res = run(["rclone", "lsf", "--files-only", "--include", "*.mp4", f"{DRIVE_BASE}/reels"])
   if res.returncode != 0:
+    if "invalid_grant" in res.stderr or "expired or revoked" in res.stderr:
+      raise RuntimeError(
+          "DRIVE TOKEN EXPIRED: rclone gdrive token expire/revoke ho gaya hai. "
+          "Fix: rclone config reconnect gdrive: chalakar naya rclone.conf "
+          "GitHub secret RCLONE_CONF me update karo. "
+          f"({res.stderr.strip()})"
+      )
     raise RuntimeError(f"rclone lsf failed: {res.stderr}")
   return sorted(line.strip() for line in res.stdout.splitlines() if line.strip())
 
@@ -213,13 +220,23 @@ def schedule_existing_private(youtube):
       latest = max([d for d in queued] + ([latest] if latest else []))
     return latest
   except Exception as e:
-    print(f"Schedule existing private failed: {e}")
+    # Non-blocking: purane private schedule na ho paye (jaise YT token me
+    # sirf youtube.upload scope ho) tab bhi naya upload rukna nahi chahiye.
+    # Naye upload ka publishAt videos.insert se lagta hai, uske liye
+    # youtube.upload scope hi kaafi hai. Existing videos ko API se
+    # schedule karne ke liye token me youtube.force-ssl (ya youtube)
+    # scope chahiye hoga.
+    print(f"WARNING: Schedule existing private skipped (upload jaari rahega): {e}")
     return latest
 
 
 def main() -> None:
   youtube_early = build_youtube_client()
-  latest_queued = schedule_existing_private(youtube_early)
+  try:
+    latest_queued = schedule_existing_private(youtube_early)
+  except Exception as e:
+    print(f"WARNING: schedule-existing check fail, upload jaari: {e}")
+    latest_queued = None
   uploaded = load_uploaded()
   all_mp4s = list_drive_mp4s()
   pending = [name for name in all_mp4s if name not in uploaded]
