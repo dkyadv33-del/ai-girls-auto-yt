@@ -1,3 +1,10 @@
+"""Sara IG -> YouTube, Drive-free.
+
+Har run: Instagram reels list (gallery-dl + IG_COOKIES), state/uploaded_ids.json
+se duplicate check, sabse purani bachi reel download, song check + Gemini
+metadata (purana logic), YouTube upload private + publishAt = upload + 3h.
+State repo me commit back hota hai (workflow step).
+"""
 import asyncio
 import json
 import os
@@ -11,12 +18,18 @@ from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
 IG_USERNAME = os.environ.get("IG_USERNAME", "ai.girl_s").strip()
-DRIVE_BASE = os.environ.get("DRIVE_BASE", f"gdrive:IG_Auto_YT/{IG_USERNAME}").strip()
 DEFAULT_PRIVACY = os.environ.get("YT_PRIVACY", "public").strip()
-YT_TOKEN_JSON = os.environ["YT_TOKEN_JSON"]
+YT_TOKEN_JSON = os.environ.get("YT_TOKEN_JSON", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+DRY_RUN = os.environ.get("DRY_RUN", "").strip() in ("1", "true", "yes")
+# Is date (IST) se pehle ki reels "pehle handle ho chuki" mani jati hain:
+# last successful Drive upload 24 Dec 2026 tha, 25 Dec se runs fail the.
+# State file me cutoff ho to wahi chalega; ye sirf pehle seed ke liye hai.
+SEED_CUTOFF_IST = os.environ.get("SEED_CUTOFF_IST", "2026-12-25T00:00:00+05:30").strip()
+MAX_LIST = int(os.environ.get("MAX_LIST", "60") or "60")
 
-UPLOADED_FILE = Path("uploaded_ids.txt")
+STATE_FILE = Path("state/uploaded_ids.json")
+COOKIES_PATH = Path("cookies.txt")
 TMP_DIR = Path("tmp_upload")
 TMP_DIR.mkdir(exist_ok=True)
 
@@ -25,37 +38,111 @@ def run(cmd: list[str]) -> subprocess.CompletedProcess:
   return subprocess.run(cmd, check=False, text=True, capture_output=True)
 
 
-def load_uploaded() -> set[str]:
-  res = run(["rclone", "copyto", f"{DRIVE_BASE}/uploaded_ids.txt", str(UPLOADED_FILE)])
-  if res.returncode == 0 and UPLOADED_FILE.exists():
-    return {
-        line.strip()
-        for line in UPLOADED_FILE.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    }
-  UPLOADED_FILE.touch()
-  return set()
+def load_state() -> dict:
+  if STATE_FILE.exists():
+    try:
+      data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+      if isinstance(data, dict):
+        data.setdefault("uploaded", [])
+        data.setdefault("cutoff_ist", SEED_CUTOFF_IST)
+        return data
+    except Exception as e:
+      raise RuntimeError(f"State file kharab hai, duplicate risk - ruk raha hu: {e}")
+  return {"cutoff_ist": SEED_CUTOFF_IST, "uploaded": []}
 
 
-def save_uploaded(uploaded: set[str]) -> None:
-  UPLOADED_FILE.write_text("\n".join(sorted(uploaded)) + "\n", encoding="utf-8")
-  res = run(["rclone", "copyto", str(UPLOADED_FILE), f"{DRIVE_BASE}/uploaded_ids.txt"])
-  if res.returncode != 0:
-    raise RuntimeError(f"Failed to upload state file: {res.stderr}")
+def save_state(state: dict) -> None:
+  STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+  STATE_FILE.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def list_drive_mp4s() -> list[str]:
-  res = run(["rclone", "lsf", "--files-only", "--include", "*.mp4", f"{DRIVE_BASE}/reels"])
-  if res.returncode != 0:
-    if "invalid_grant" in res.stderr or "expired or revoked" in res.stderr:
-      raise RuntimeError(
-          "DRIVE TOKEN EXPIRED: rclone gdrive token expire/revoke ho gaya hai. "
-          "Fix: rclone config reconnect gdrive: chalakar naya rclone.conf "
-          "GitHub secret RCLONE_CONF me update karo. "
-          f"({res.stderr.strip()})"
-      )
-    raise RuntimeError(f"rclone lsf failed: {res.stderr}")
-  return sorted(line.strip() for line in res.stdout.splitlines() if line.strip())
+def _parse_dt(value) -> datetime | None:
+  if value is None:
+    return None
+  if isinstance(value, (int, float)):
+    return datetime.fromtimestamp(value, tz=timezone.utc)
+  s = str(value).strip()
+  for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+    try:
+      dt = datetime.strptime(s.replace("Z", "+0000"), fmt)
+      return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+      pass
+  try:
+    dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+  except ValueError:
+    return None
+
+
+def _collect_entries(obj, out: list[dict]) -> None:
+  """gallery-dl -j output se reel entries nikalo (structure version par badalta hai)."""
+  if isinstance(obj, dict):
+    media_id = obj.get("media_id") or obj.get("id") or obj.get("pk")
+    date = _parse_dt(obj.get("date") or obj.get("taken_at") or obj.get("timestamp"))
+    ext = str(obj.get("extension") or "").lower()
+    is_video = ext == "mp4" or bool(obj.get("video_url")) or obj.get("media_type") == 2
+    if media_id and date and is_video:
+      out.append({
+          "media_id": str(media_id),
+          "shortcode": str(obj.get("shortcode") or obj.get("code") or ""),
+          "date": date,
+          "caption": str(obj.get("description") or obj.get("caption") or "").strip(),
+          "video_url": str(obj.get("video_url") or obj.get("url") or ""),
+      })
+    for v in obj.values():
+      _collect_entries(v, out)
+  elif isinstance(obj, list):
+    for v in obj:
+      _collect_entries(v, out)
+
+
+def list_ig_reels() -> list[dict]:
+  cmd = ["gallery-dl", "-j", "--range", f"1-{MAX_LIST}",
+         f"https://www.instagram.com/{IG_USERNAME}/reels/"]
+  if COOKIES_PATH.exists() and COOKIES_PATH.stat().st_size:
+    cmd[2:2] = ["--cookies", str(COOKIES_PATH)]
+  res = run(cmd)
+  if res.returncode != 0 and not res.stdout.strip():
+    raise RuntimeError(f"gallery-dl list fail (IG cookies expire?): {res.stderr[-500:]}")
+  entries: list[dict] = []
+  try:
+    _collect_entries(json.loads(res.stdout), entries)
+  except Exception:
+    for line in res.stdout.splitlines():
+      line = line.strip()
+      if line.startswith(("{", "[")):
+        try:
+          _collect_entries(json.loads(line), entries)
+        except Exception:
+          pass
+  # dedupe by media_id, purani pehle
+  seen, uniq = set(), []
+  for e in sorted(entries, key=lambda x: x["date"]):
+    if e["media_id"] not in seen:
+      seen.add(e["media_id"])
+      uniq.append(e)
+  return uniq
+
+
+def download_reel(entry: dict) -> Path:
+  local = TMP_DIR / f"{entry['date']:%Y%m%d_%H%M%S}_{entry['media_id']}.mp4"
+  if entry["shortcode"]:
+    cmd = ["gallery-dl", "--directory", str(TMP_DIR),
+           "--filename", local.name, "--filter", "extension == 'mp4'",
+           f"https://www.instagram.com/reel/{entry['shortcode']}/"]
+    if COOKIES_PATH.exists() and COOKIES_PATH.stat().st_size:
+      cmd[1:1] = ["--cookies", str(COOKIES_PATH)]
+    res = run(cmd)
+    if local.exists() and local.stat().st_size:
+      return local
+    print(f"gallery-dl single download warning: {res.stderr[-300:]}")
+  if entry["video_url"].startswith("http"):
+    r = requests.get(entry["video_url"], timeout=120)
+    r.raise_for_status()
+    local.write_bytes(r.content)
+    return local
+  raise RuntimeError(f"Reel download nahi hua: {entry['media_id']}")
 
 
 def build_youtube_client():
@@ -230,77 +317,68 @@ def schedule_existing_private(youtube):
     return latest
 
 
+
 def main() -> None:
-  youtube_early = build_youtube_client()
+  state = load_state()
+  cutoff = _parse_dt(state["cutoff_ist"])
+  done_ids = {str(u.get("media_id")) for u in state["uploaded"]}
+  reels = list_ig_reels()
+  pending = [r for r in reels if r["date"] >= cutoff and r["media_id"] not in done_ids]
+  print(f"IG reels listed: {len(reels)} | cutoff {state['cutoff_ist']} | "
+        f"already uploaded: {len(done_ids)} | pending: {len(pending)}")
+  for r in pending:
+    print(f"  pending {r['date'].astimezone(timezone(timedelta(hours=5, minutes=30))):%Y-%m-%d %H:%M IST} "
+          f"id={r['media_id']} code={r['shortcode']} caption={r['caption'][:60]!r}")
+  if not pending:
+    print("No pending reels to upload.")
+    save_state(state)
+    return
+  target = pending[0]  # sabse purani bachi hui, ek run me ek hi
+  if DRY_RUN:
+    print(f"DRY_RUN: upload hota -> {target['media_id']} ({target['shortcode']}). Kuch upload nahi kiya.")
+    return
+
+  youtube = build_youtube_client()
   try:
-    latest_queued = schedule_existing_private(youtube_early)
+    latest_queued = schedule_existing_private(youtube)
   except Exception as e:
     print(f"WARNING: schedule-existing check fail, upload jaari: {e}")
     latest_queued = None
-  uploaded = load_uploaded()
-  all_mp4s = list_drive_mp4s()
-  pending = [name for name in all_mp4s if name not in uploaded]
 
-  print(f"Total on Drive: {len(all_mp4s)} | Uploaded: {len(uploaded)} | Pending: {len(pending)}")
-  if not pending:
-    print("No pending reels to upload.")
-    return
-
-  target = pending[0]
-  stem = target[:-4]
-  local_mp4 = TMP_DIR / target
-  local_txt = TMP_DIR / f"{stem}.txt"
-
-  res = run(["rclone", "copyto", f"{DRIVE_BASE}/reels/{target}", str(local_mp4)])
-  if res.returncode != 0 or not local_mp4.exists():
-    raise RuntimeError(f"Failed to download {target}: {res.stderr}")
-
-  caption = ""
-  txt_res = run(["rclone", "copyto", f"{DRIVE_BASE}/reels/{stem}.txt", str(local_txt)])
-  if txt_res.returncode == 0 and local_txt.exists():
-    caption = local_txt.read_text(encoding="utf-8", errors="ignore").strip()
-
-  # 1. Pre-upload copyright audio check
+  local_mp4 = download_reel(target)
+  caption = target["caption"]
   privacy_status, audio_msg = check_copyright_audio(local_mp4)
   print("Audio Check:", audio_msg)
-
-  # 2. Generate SEO title, description & tags
   title, description, tags = generate_metadata_with_gemini(caption)
   print(f"Generated Title: {title} | Tags: {len(tags)}")
 
-  # 3. Upload to YouTube
-  youtube = youtube_early
   publish_dt = datetime.now(timezone.utc) + timedelta(hours=3)
   if latest_queued and latest_queued + timedelta(hours=3) > publish_dt:
     publish_dt = latest_queued + timedelta(hours=3)
-  privacy_status = "private"
   body = {
-      "snippet": {
-          "title": title,
-          "description": description,
-          "tags": tags,
-          "categoryId": "22",
-      },
-      "status": {
-          "privacyStatus": "private",
-          "publishAt": _rfc3339(publish_dt),
-          "selfDeclaredMadeForKids": False,
-      },
+      "snippet": {"title": title, "description": description, "tags": tags, "categoryId": "22"},
+      "status": {"privacyStatus": "private", "publishAt": _rfc3339(publish_dt),
+                 "selfDeclaredMadeForKids": False},
   }
   print(f"Scheduling new upload publishAt {_rfc3339(publish_dt)} (upload + 3h)")
-
   media = MediaFileUpload(str(local_mp4), mimetype="video/mp4", chunksize=-1, resumable=True)
-  print(f"Uploading {target} -> YouTube ({privacy_status})")
   request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
   response = None
   while response is None:
     _, response = request.next_chunk()
-
   video_id = response.get("id")
-  print(f"Uploaded successfully! Video ID: {video_id} ({privacy_status})")
+  print(f"Uploaded successfully! Video ID: {video_id} (private, scheduled)")
 
-  uploaded.add(target)
-  save_uploaded(uploaded)
+  state["uploaded"].append({
+      "media_id": target["media_id"],
+      "shortcode": target["shortcode"],
+      "ig_date_ist": target["date"].astimezone(timezone(timedelta(hours=5, minutes=30))).isoformat(),
+      "video_id": video_id,
+      "publish_at_utc": _rfc3339(publish_dt),
+      "title": title,
+  })
+  save_state(state)
+  print("State save ho gaya (workflow commit back karega).")
 
 
 if __name__ == "__main__":
