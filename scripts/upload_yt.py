@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import requests
 from google.auth.transport.requests import Request
@@ -139,7 +140,86 @@ Return ONLY valid JSON with keys:
     return fallback_title, fallback_desc[:5000], ["shorts", "reels", "viral", "ai"]
 
 
+
+def _rfc3339(dt):
+  return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def schedule_existing_private(youtube):
+  """Schedule all existing private (unscheduled) videos: first in ~1h, then every 3h.
+  Returns the latest publishAt already queued (or None)."""
+  latest = None
+  try:
+    ch = youtube.channels().list(part="contentDetails", mine=True).execute()
+    items = ch.get("items") or []
+    if not items:
+      print("Schedule check: no channel found for token.")
+      return None
+    uploads_pl = items[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+    video_ids = []
+    page = None
+    while True:
+      resp = youtube.playlistItems().list(
+          part="contentDetails", playlistId=uploads_pl, maxResults=50, pageToken=page
+      ).execute()
+      for it in resp.get("items", []):
+        video_ids.append(it["contentDetails"]["videoId"])
+      page = resp.get("nextPageToken")
+      if not page:
+        break
+    videos = []
+    for i in range(0, len(video_ids), 50):
+      resp = youtube.videos().list(
+          part="snippet,status", id=",".join(video_ids[i:i + 50])
+      ).execute()
+      videos.extend(resp.get("items", []))
+    now = datetime.now(timezone.utc)
+    queued = []
+    pending_private = []
+    for v in videos:
+      status = v.get("status", {})
+      publish_at = status.get("publishAt")
+      if status.get("privacyStatus") == "private" and publish_at:
+        try:
+          dt = datetime.fromisoformat(publish_at.replace("Z", "+00:00"))
+          if dt > now:
+            queued.append(dt)
+        except ValueError:
+          pass
+      elif status.get("privacyStatus") == "private":
+        pending_private.append(v)
+    pending_private.sort(key=lambda v: v.get("snippet", {}).get("publishedAt", ""))
+    print(f"Schedule check: {len(pending_private)} private unscheduled, {len(queued)} already scheduled.")
+    slot = now + timedelta(hours=1)
+    if queued:
+      slot = max(slot, max(queued) + timedelta(hours=3))
+    for v in pending_private:
+      title = v.get("snippet", {}).get("title", "")
+      youtube.videos().update(
+          part="status",
+          body={
+              "id": v["id"],
+              "status": {
+                  "privacyStatus": "private",
+                  "publishAt": _rfc3339(slot),
+                  "selfDeclaredMadeForKids": False,
+              },
+          },
+      ).execute()
+      print(f"Scheduled existing {v['id']} | {title} | publishAt {_rfc3339(slot)}")
+      latest = slot
+      slot += timedelta(hours=3)
+    if queued:
+      latest = max([d for d in queued] + ([latest] if latest else []))
+    return latest
+  except Exception as e:
+    print(f"Schedule existing private failed: {e}")
+    return latest
+
+
 def main() -> None:
+  youtube_early = build_youtube_client()
+  latest_queued = schedule_existing_private(youtube_early)
   uploaded = load_uploaded()
   all_mp4s = list_drive_mp4s()
   pending = [name for name in all_mp4s if name not in uploaded]
@@ -172,7 +252,11 @@ def main() -> None:
   print(f"Generated Title: {title} | Tags: {len(tags)}")
 
   # 3. Upload to YouTube
-  youtube = build_youtube_client()
+  youtube = youtube_early
+  publish_dt = datetime.now(timezone.utc) + timedelta(hours=3)
+  if latest_queued and latest_queued + timedelta(hours=3) > publish_dt:
+    publish_dt = latest_queued + timedelta(hours=3)
+  privacy_status = "private"
   body = {
       "snippet": {
           "title": title,
@@ -181,10 +265,12 @@ def main() -> None:
           "categoryId": "22",
       },
       "status": {
-          "privacyStatus": privacy_status,
+          "privacyStatus": "private",
+          "publishAt": _rfc3339(publish_dt),
           "selfDeclaredMadeForKids": False,
       },
   }
+  print(f"Scheduling new upload publishAt {_rfc3339(publish_dt)} (upload + 3h)")
 
   media = MediaFileUpload(str(local_mp4), mimetype="video/mp4", chunksize=-1, resumable=True)
   print(f"Uploading {target} -> YouTube ({privacy_status})")
